@@ -179,11 +179,17 @@ open class AccountController {
     public func renameAccount(id: UUID, name: String) async {
         guard !isMutating, !isAddingAccount else { return }
         isMutating = true
-        defer { isMutating = false }
+        defer { isMutating = false; completePendingResetCheckIfNeeded() }
         do {
             try await store.renameAccount(id: id, name: name)
-            apply(try await store.loadRegistry())
-        } catch { showError(error) }
+            let registry = try await store.loadRegistry()
+            withBatchedUpdates {
+                apply(registry)
+                visibleError = nil
+            }
+        } catch {
+            reportError(error)
+        }
     }
 
     public func start() async {
