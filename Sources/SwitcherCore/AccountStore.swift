@@ -63,28 +63,42 @@ public actor AccountStore: AccountStoring {
 
     private var accountsURL: URL { baseURL.appending(path: "accounts.json") }
     private var settingsURL: URL { baseURL.appending(path: "settings.json") }
+    private var subscriptionCacheURL: URL { baseURL.appending(path: "subscription-cache.json") }
     private var usageCacheURL: URL { baseURL.appending(path: "usage-cache.json") }
     private var profilesURL: URL { baseURL.appending(path: "accounts", directoryHint: .isDirectory) }
-    public nonisolated var resetExpiryLogURL: URL { baseURL.appending(path: "reset-expiry-experiment.jsonl") }
+    private var legacyResetLogURL: URL { baseURL.appending(path: "reset-expiry-experiment.jsonl") }
+    public nonisolated var resetExpiryLogURL: URL { baseURL.appending(path: "auto-reset.jsonl") }
 
     func loadResetExpiryLog() throws -> [ResetExpiryEvent] {
         try prepareDirectories()
         guard fileManager.fileExists(atPath: resetExpiryLogURL.path) else { return [] }
-        return try readChecked(resetExpiryLogURL).split(separator: 0x0A).map {
-            try Self.decoder.decode(ResetExpiryEvent.self, from: Data($0))
+        // Skip partial or damaged trailing lines rather than permanently bricking automation.
+        return try readChecked(resetExpiryLogURL).split(separator: 0x0A).compactMap { line in
+            try? Self.decoder.decode(ResetExpiryEvent.self, from: Data(line))
         }
     }
 
     func appendResetExpiryLog(_ events: [ResetExpiryEvent]) throws {
+        guard !events.isEmpty else { return }
         try prepareDirectories()
         try checkPath(resetExpiryLogURL)
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        encoder.outputFormatting = [.sortedKeys]
+
+        if fileManager.fileExists(atPath: resetExpiryLogURL.path),
+           let size = (try? fileManager.attributesOfItem(atPath: resetExpiryLogURL.path)[.size] as? NSNumber)?.intValue,
+           size > 262_144 {
+            let existing = (try? loadResetExpiryLog()) ?? []
+            let compacted = AutoReset.compactedHistory(existing + events)
+            try writeResetLog(compacted, using: encoder)
+            return
+        }
+
         if !fileManager.fileExists(atPath: resetExpiryLogURL.path) {
             try secureAtomicWrite(Data(), to: resetExpiryLogURL)
         }
         try restrictPermissions(resetExpiryLogURL, directory: false)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        encoder.outputFormatting = [.sortedKeys]
         var bytes = Data()
         for event in events {
             bytes.append(try encoder.encode(event))
@@ -100,6 +114,15 @@ public actor AccountStore: AccountStoring {
             throw error
         }
         try handle.close()
+    }
+
+    private func writeResetLog(_ events: [ResetExpiryEvent], using encoder: JSONEncoder) throws {
+        var bytes = Data()
+        for event in events {
+            bytes.append(try encoder.encode(event))
+            bytes.append(0x0A)
+        }
+        try secureAtomicWrite(bytes, to: resetExpiryLogURL)
     }
 
     public func loadRegistry() throws -> AccountRegistry {
@@ -138,6 +161,13 @@ public actor AccountStore: AccountStoring {
         try writeJSON(settings, to: settingsURL)
     }
 
+    public func updateSettings(_ mutate: @Sendable (inout AppSettings) -> Void) throws -> AppSettings {
+        var updated = try loadSettings()
+        mutate(&updated)
+        try saveSettings(updated)
+        return updated
+    }
+
     public func loadUsageCache() throws -> UsageCache {
         try prepareDirectories()
         if let usageCache { return usageCache }
@@ -151,16 +181,105 @@ public actor AccountStore: AccountStoring {
     }
 
     public func cacheWeeklyUsage(_ usage: WeeklyUsage, profileID: UUID, fetchedAt: Date = Date()) throws {
+        try cacheWeeklyUsage([UsageCacheEntry(profileID: profileID, usage: usage, fetchedAt: fetchedAt)])
+    }
+
+    public func cacheWeeklyUsage(_ entries: [UsageCacheEntry]) throws {
+        guard !entries.isEmpty else { return }
         let registry = try loadRegistry()
-        guard registry.accounts.contains(where: { $0.id == profileID }) else { return }
+        let accountIDs = Set(registry.accounts.map(\.id))
         var cache = try loadUsageCache()
-        let entry = UsageCacheEntry(profileID: profileID, usage: usage, fetchedAt: fetchedAt)
-        if let index = cache.entries.firstIndex(where: { $0.profileID == profileID }) {
-            cache.entries[index] = entry
-        } else {
-            cache.entries.append(entry)
+        var changed = false
+        for entry in entries where accountIDs.contains(entry.profileID) {
+            if let index = cache.entries.firstIndex(where: { $0.profileID == entry.profileID }) {
+                cache.entries[index] = entry
+            } else {
+                cache.entries.append(entry)
+            }
+            changed = true
         }
-        try saveUsageCache(cache)
+        if changed { try saveUsageCache(cache) }
+    }
+
+    private struct SubscriptionCacheEntry: Codable {
+        let profileID: UUID
+        let accountID: String
+        let value: LiveSubscription
+    }
+
+    private func readSubscriptionCache() throws -> [SubscriptionCacheEntry] {
+        try prepareDirectories()
+        guard fileManager.fileExists(atPath: subscriptionCacheURL.path) else { return [] }
+        return try Self.decoder.decode([SubscriptionCacheEntry].self, from: readChecked(subscriptionCacheURL))
+    }
+
+    public func loadLiveSubscriptions() throws -> [UUID: LiveSubscription] {
+        let registry = try loadRegistry()
+        var result: [UUID: LiveSubscription] = [:]
+        for entry in try readSubscriptionCache() {
+            guard registry.accounts.contains(where: {
+                $0.id == entry.profileID && $0.accountID == entry.accountID
+            }) else { continue }
+            result[entry.profileID] = entry.value
+        }
+        return result
+    }
+
+    public func cacheLiveSubscription(_ value: LiveSubscription, profile: AccountProfile) throws {
+        let registry = try loadRegistry()
+        guard let accountID = profile.accountID, !accountID.isEmpty,
+              registry.accounts.contains(where: { $0.id == profile.id && $0.accountID == accountID }) else { return }
+        // A corrupt derived cache must not prevent a fresh service result from
+        // recovering it. The source credentials and registry are never changed.
+        var entries = (try? readSubscriptionCache()) ?? []
+        entries.removeAll { entry in
+            entry.profileID == profile.id || !registry.accounts.contains(where: {
+                $0.id == entry.profileID && $0.accountID == entry.accountID
+            })
+        }
+        entries.append(SubscriptionCacheEntry(profileID: profile.id, accountID: accountID, value: value))
+        try writeJSON(entries, to: subscriptionCacheURL)
+    }
+
+    public func subscriptionCredential(profile: AccountProfile, isActive: Bool) throws -> Data {
+        let (_, bytes) = try readVerifiedSubscriptionCredential(profile: profile, isActive: isActive)
+        return bytes
+    }
+
+    func parsedSubscriptionCredential(profile: AccountProfile, isActive: Bool) throws -> ParsedCredential {
+        let (parsed, _) = try readVerifiedSubscriptionCredential(profile: profile, isActive: isActive)
+        return parsed
+    }
+
+    private func readVerifiedSubscriptionCredential(
+        profile: AccountProfile,
+        isActive: Bool
+    ) throws -> (parsed: ParsedCredential, bytes: Data) {
+        let home = isActive ? activeHomeURL : profileHome(id: profile.id)
+        let bytes = try readChecked(home.appending(path: "auth.json"))
+        guard bytes.count <= ParsedCredential.maximumCredentialBytes else {
+            throw AccountStoreError.activeCredentialMismatch
+        }
+        let parsed: ParsedCredential
+        do {
+            parsed = try ParsedCredential.decode(bytes)
+        } catch {
+            throw CodexClientError.identityUnavailable
+        }
+        guard let identity = parsed.localIdentity, identity.matches(profile) else {
+            throw AccountStoreError.activeCredentialMismatch
+        }
+        return (parsed, bytes)
+    }
+
+    public func permitsSubscriptionCredentialRenewal(profile: AccountProfile) throws -> Bool {
+        _ = try parsedSubscriptionCredential(profile: profile, isActive: false)
+        guard activeCredentialExists() else { return true }
+        guard let current = try CredentialIdentity.decode(readChecked(activeHomeURL.appending(path: "auth.json"))) else { return false }
+        if current.accountID == profile.accountID { return false }
+        if let email = current.email, let expected = profile.email,
+           email.caseInsensitiveCompare(expected) == .orderedSame { return false }
+        return true
     }
 
     public func profile(id: UUID) throws -> AccountProfile {
@@ -208,7 +327,12 @@ public actor AccountStore: AccountStoring {
         return directory
     }
 
+    @available(*, deprecated, message: "Use syncActiveCredential or createProfileDirectory and addProfile instead")
     public func importCurrentProfile(_ profile: AccountProfile) throws {
+        try seedActiveProfile(profile)
+    }
+
+    func seedActiveProfile(_ profile: AccountProfile) throws {
         let source = activeHomeURL.appending(path: "auth.json")
         guard fileManager.fileExists(atPath: source.path) else {
             throw AccountStoreError.activeCredentialMissing
@@ -271,22 +395,55 @@ public actor AccountStore: AccountStoring {
         }
     }
 
-    /// The live login determines the active profile. Identify and save the same credential bytes.
-    public func syncActiveCredential() throws -> AccountRegistry {
-        var current = try loadRegistry()
-        guard activeCredentialExists() else {
-            if current.activeAccountID != nil {
-                current.activeAccountID = nil
-                try saveRegistry(current)
-            }
-            return current
-        }
+    private func readActiveCredential() throws -> (bytes: Data, identity: AccountIdentity)? {
+        guard activeCredentialExists() else { return nil }
         let bytes = try readChecked(activeHomeURL.appending(path: "auth.json"))
         guard let identity = try CredentialIdentity.decode(bytes) else {
             throw CodexClientError.identityUnavailable
         }
+        return (bytes, identity)
+    }
+
+    private func clearActiveAccountIfMissing() throws -> AccountRegistry {
+        var current = try loadRegistry()
+        if current.activeAccountID != nil {
+            current.activeAccountID = nil
+            try saveRegistry(current)
+        }
+        return current
+    }
+
+    /// The live login determines the active profile. Identify and save the same credential bytes.
+    public func syncActiveCredential() throws -> AccountRegistry {
+        guard let (bytes, identity) = try readActiveCredential() else {
+            return try clearActiveAccountIfMissing()
+        }
         try registerActiveIdentity(identity, credential: bytes)
         return try loadRegistry()
+    }
+
+    /// Stop the matching resident reader before replacing its credential. Recheck
+    /// the live login after suspension so a newer Desktop login is never lost.
+    public func syncActiveCredential(beforeUpdatingProfile: @Sendable (URL) async throws -> Void) async throws -> AccountRegistry {
+        while true {
+            let current = try loadRegistry()
+            guard let (bytes, identity) = try readActiveCredential() else {
+                return try clearActiveAccountIfMissing()
+            }
+            if let profile = current.accounts.first(where: { identity.matches($0) }) {
+                let home = profileHome(id: profile.id)
+                if try readChecked(home.appending(path: "auth.json")) != bytes {
+                    try await beforeUpdatingProfile(home)
+                    try Task.checkCancellation()
+                    guard activeCredentialExists(),
+                          try readChecked(activeHomeURL.appending(path: "auth.json")) == bytes else { continue }
+                    let latest = try loadRegistry()
+                    guard latest.accounts.first(where: { identity.matches($0) })?.id == profile.id else { continue }
+                }
+            }
+            try registerActiveIdentity(identity, credential: bytes)
+            return try loadRegistry()
+        }
     }
 
     public func removeAccount(id: UUID) throws {
@@ -301,6 +458,11 @@ public actor AccountStore: AccountStoring {
         if cache.entries.contains(where: { $0.profileID == id }) {
             cache.entries.removeAll(where: { $0.profileID == id })
             try saveUsageCache(cache)
+        }
+        if fileManager.fileExists(atPath: subscriptionCacheURL.path) {
+            var subscriptions = (try? readSubscriptionCache()) ?? []
+            subscriptions.removeAll(where: { $0.profileID == id })
+            try writeJSON(subscriptions, to: subscriptionCacheURL)
         }
         let original = current
         current.accounts.removeAll(where: { $0.id == id })
@@ -318,6 +480,30 @@ public actor AccountStore: AccountStoring {
             }
             throw removalError
         }
+    }
+
+    public func setAccountNote(id: UUID, note: String) throws -> AccountRegistry {
+        var current = try loadRegistry()
+        guard let index = current.accounts.firstIndex(where: { $0.id == id }) else {
+            throw AccountStoreError.profileNotFound
+        }
+        let trimmed = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        current.accounts[index].note = trimmed.isEmpty ? nil : trimmed
+        try saveRegistry(current)
+        return current
+    }
+
+    public func moveAccount(id: UUID, to targetID: UUID) throws -> AccountRegistry {
+        var current = try loadRegistry()
+        guard let source = current.accounts.firstIndex(where: { $0.id == id }),
+              let destination = current.accounts.firstIndex(where: { $0.id == targetID }) else {
+            throw AccountStoreError.profileNotFound
+        }
+        guard source != destination else { return current }
+        let profile = current.accounts.remove(at: source)
+        current.accounts.insert(profile, at: destination)
+        try saveRegistry(current)
+        return current
     }
 
     public func saveCurrentCredential() throws {
@@ -394,6 +580,11 @@ public actor AccountStore: AccountStoring {
         try restrictPermissions(baseURL, directory: true)
         try fileManager.createDirectory(at: profilesURL, withIntermediateDirectories: true)
         try restrictPermissions(profilesURL, directory: true)
+        if !fileManager.fileExists(atPath: resetExpiryLogURL.path),
+           fileManager.fileExists(atPath: legacyResetLogURL.path) {
+            try checkPath(legacyResetLogURL)
+            try? fileManager.moveItem(at: legacyResetLogURL, to: resetExpiryLogURL)
+        }
     }
 
     private func copyCredential(from source: URL, to destination: URL) throws {
@@ -415,16 +606,11 @@ public actor AccountStore: AccountStoring {
 
     private func removeProfileDirectory(_ path: URL) throws {
         #if os(Windows)
-        func checkTree(_ directory: URL) throws {
-            try checkPath(directory)
-            for child in try fileManager.contentsOfDirectory(at: directory, includingPropertiesForKeys: [.isDirectoryKey]) {
-                try checkPath(child)
-                if try child.resourceValues(forKeys: [.isDirectoryKey]).isDirectory == true { try checkTree(child) }
-            }
-        }
-        try checkTree(path)
-        #endif
+        let error = switcher_remove_directory(path.path)
+        guard error == 0 else { throw windowsError(error) }
+        #else
         try fileManager.removeItem(at: path)
+        #endif
     }
 
     private func secureAtomicWrite(_ bytes: Data, to destination: URL) throws {

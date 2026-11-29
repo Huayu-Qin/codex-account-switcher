@@ -6,8 +6,10 @@ struct ManageAccountsView: View {
     var showsHeader = true
     let onBack: () -> Void
 
-    @State private var nameDrafts: [UUID: String] = [:]
-    @State private var page: ManageAccountsPage = .accounts
+    @ViewState private var nameDrafts: [UUID: String] = [:]
+    @ViewState private var page: ManageAccountsPage = .accounts
+    @ViewState private var note = ""
+    @ViewState private var noteError: String?
 
     var body: some View {
         VStack(spacing: 0) {
@@ -24,6 +26,8 @@ struct ManageAccountsView: View {
             switch page {
             case .accounts:
                 accountList
+            case let .editNote(account):
+                editNote(account)
             case let .remove(account):
                 removePage(account)
             }
@@ -34,8 +38,10 @@ struct ManageAccountsView: View {
         switch page {
         case .accounts:
             model.text("accounts")
+        case .editNote:
+            model.text("edit_account_note")
         case let .remove(account):
-            model.format("remove_title", account.displayName)
+            model.format("remove_title", account.confirmationTitle)
         }
     }
 
@@ -43,7 +49,7 @@ struct ManageAccountsView: View {
         switch page {
         case .accounts:
             onBack()
-        case .remove:
+        case .remove, .editNote:
             page = .accounts
         }
     }
@@ -62,12 +68,9 @@ struct ManageAccountsView: View {
                 .frame(maxWidth: .infinity)
                 .padding(.vertical, 24)
             } else {
-                VStack(spacing: 2) {
-                    ForEach(model.accounts) { account in
-                        managedAccountRow(account)
-                    }
+                CappedScrollList(items: model.accounts, limit: 6) { items in
+                    managedRows(items)
                 }
-                .padding(5)
             }
 
             Divider()
@@ -121,6 +124,15 @@ struct ManageAccountsView: View {
         }
     }
 
+    private func managedRows(_ accounts: [AccountProfile]) -> some View {
+        VStack(spacing: 2) {
+            ForEach(accounts) { account in
+                managedAccountRow(account)
+            }
+        }
+        .padding(5)
+    }
+
     private var signInHint: some View {
         let hint = model.text(model.isAddingAccount ? "sign_in_pending_hint" : "sign_in_hint")
         return Text(hint)
@@ -129,6 +141,40 @@ struct ManageAccountsView: View {
             .lineLimit(1)
             .truncationMode(.tail)
             .help(hint)
+    }
+
+    private func editNote(_ account: AccountProfile) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            TextField(model.text("account_note"), text: $note)
+                .textFieldStyle(.roundedBorder)
+                .accessibilityLabel(model.text("account_note"))
+            Text(model.text("account_note_hint"))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let noteError {
+                Text(noteError)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+            }
+            HStack {
+                Spacer()
+                Button(model.text("cancel")) { page = .accounts }
+                    .buttonStyle(.bordered)
+                Button(model.text("save_account_note")) {
+                    Task {
+                        do {
+                            try await model.setAccountNote(id: account.id, note: note)
+                            page = .accounts
+                        } catch {
+                            noteError = error.localizedDescription
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+            }
+        }
+        .padding(14)
+        .disabled(model.isMutating)
     }
 
     private func removePage(_ account: AccountProfile) -> some View {
@@ -177,18 +223,37 @@ struct ManageAccountsView: View {
     }
 
     private func managedAccountRow(_ account: AccountProfile) -> some View {
-        let title = account.email.flatMap { $0.isEmpty ? nil : $0 } ?? account.displayName
+        let title = account.preferredTitle
         return HStack(spacing: 9) {
+            if model.accounts.count > 1 {
+                Image(systemName: "line.3.horizontal")
+                    .foregroundStyle(.secondary)
+                    .frame(width: 20, height: 28)
+                    .contentShape(Rectangle())
+                    .help(model.text("drag_to_reorder"))
+                    .accessibilityLabel(model.text("drag_to_reorder"))
+                    .draggable(account.id.uuidString)
+            }
+
             Text(account.initials)
                 .font(.system(size: 10.5, weight: .semibold, design: .rounded))
                 .frame(width: 28, height: 28)
                 .background(Color.primary.opacity(0.10), in: Circle())
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(verbatim: title)
                     .font(.system(size: 12, weight: .medium))
                     .lineLimit(1)
+                    .truncationMode(.tail)
                     .help(title)
+                if let email = account.labeledEmail {
+                    Text(verbatim: email)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .help(email)
+                }
                 HStack {
                     TextField("Name", text: Binding(
                         get: { nameDrafts[account.id] ?? account.displayName },
@@ -205,6 +270,19 @@ struct ManageAccountsView: View {
 
             Spacer(minLength: 5)
 
+            Button {
+                note = account.note ?? ""
+                noteError = nil
+                page = .editNote(account)
+            } label: {
+                Image(systemName: "pencil")
+                    .frame(width: 25, height: 25)
+            }
+            .buttonStyle(.plain)
+            .help(model.text("edit_account_note"))
+            .accessibilityLabel(model.text("edit_account_note"))
+            .disabled(model.isMutating || model.isAddingAccount)
+
             if account.id == model.activeAccountID {
                 Text(model.text("active"))
                     .font(.system(size: 10.5))
@@ -217,8 +295,8 @@ struct ManageAccountsView: View {
                         .frame(width: 25, height: 25)
                 }
                 .buttonStyle(.plain)
-                .help(model.format("remove_title", account.displayName))
-                .accessibilityLabel(model.format("remove_title", account.displayName))
+                .help(model.format("remove_title", account.confirmationTitle))
+                .accessibilityLabel(model.format("remove_title", account.confirmationTitle))
                 .disabled(model.isMutating)
             }
         }
@@ -226,12 +304,21 @@ struct ManageAccountsView: View {
         .padding(.vertical, 6)
         .frame(minHeight: 44)
         .contentShape(Rectangle())
+        .dropDestination(for: String.self) { items, _ in
+            guard !model.isMutating, !model.isAddingAccount,
+                  let raw = items.first, let sourceID = UUID(uuidString: raw),
+                  sourceID != account.id,
+                  model.accounts.contains(where: { $0.id == sourceID }) else { return false }
+            Task { await model.moveAccount(id: sourceID, to: account.id) }
+            return true
+        }
     }
 }
 
 private enum ManageAccountsPage {
     case accounts
     case remove(AccountProfile)
+    case editNote(AccountProfile)
 }
 
 struct PopoverHeader: View {
@@ -258,5 +345,28 @@ struct PopoverHeader: View {
         }
         .padding(.horizontal, 7)
         .padding(.vertical, 5)
+    }
+}
+
+struct CappedScrollList<Item, Content: View>: View {
+    let items: [Item]
+    let limit: Int
+    var maxHeight: CGFloat? = nil
+    @ViewBuilder let content: ([Item]) -> Content
+
+    var body: some View {
+        if items.count <= limit && maxHeight == nil {
+            content(items)
+        } else {
+            // Intrinsic height matches the capped row count under zero-height probes.
+            content(Array(items.prefix(limit)))
+                .hidden()
+                .accessibilityHidden(true)
+                .frame(maxHeight: maxHeight)
+                .overlay {
+                    ScrollView { content(items) }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+        }
     }
 }

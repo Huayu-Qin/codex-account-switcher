@@ -15,10 +15,12 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
     private readonly CancellationTokenSource lifetime = new();
     private readonly Task reader;
     private readonly Task stderr;
-    private readonly DesktopController desktop = new(ct => DesktopController.DiscoverAsync(null, ct));
+    private readonly DesktopController desktop = new(ct => DesktopController.DiscoverAsync(ct), allowMissingInstallation: true);
     private int nextID;
+    private int disposing;
     public AccountSnapshot State { get; private set; } = AccountSnapshot.Empty;
     public event Action? Changed;
+    public event Action<string, string>? LowUsage;
 
     public CoreClient(string hostPath, string dataPath, string? activeHome = null)
     {
@@ -41,8 +43,15 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
     }
 
     public Task InitializeAsync() => SendAsync(new { command = "initialize" });
-    public Task CommandAsync(string command, Guid? accountID = null, bool? value = null, string? language = null)
-        => SendAsync(new { command, accountID, value, language });
+    public Task CommandAsync(string command, Guid? accountID = null, bool? value = null, string? language = null,
+        Guid? targetAccountID = null)
+        => SendAsync(new { command, accountID, value, language, targetAccountID });
+
+    public Task SetAccountNoteAsync(Guid accountID, string note)
+        => SendAsync(new { command = "setAccountNote", accountID, note });
+
+    public Task SetLowUsageThresholdAsync(int? threshold)
+        => SendAsync(new { command = "lowUsageThreshold", lowUsageThreshold = threshold });
 
     private async Task SendAsync(object command)
     {
@@ -53,7 +62,7 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
             var message = JsonSerializer.SerializeToNode(command)!.AsObject();
             message["id"] = id;
             await WriteAsync(message);
-            await completion.Task;
+            await completion.Task.WaitAsync(lifetime.Token);
         } finally { pending.TryRemove(id, out _); }
     }
 
@@ -61,7 +70,9 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
     {
         await writeLock.WaitAsync(lifetime.Token);
         try {
-            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message));
+            if (Volatile.Read(ref disposing) != 0 || process.HasExited)
+                throw new IOException("The shared account core stopped.");
+            await process.StandardInput.WriteLineAsync(JsonSerializer.Serialize(message).AsMemory(), lifetime.Token);
             await process.StandardInput.FlushAsync(lifetime.Token);
         } finally { writeLock.Release(); }
     }
@@ -77,11 +88,21 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
                     case "snapshot":
                         var state = message.GetProperty("state").Deserialize<AccountSnapshot>(AccountSnapshot.JsonOptions)
                             ?? throw new IOException("Invalid account state.");
-                        context.Post(_ => { State = state; Changed?.Invoke(); }, null);
+                        context.Post(_ => {
+                            if (state.Strings == null || state.Strings.Count == 0)
+                                state = state with { Strings = State.Strings };
+                            State = state;
+                            Changed?.Invoke();
+                        }, null);
+                        break;
+                    case "lowUsage":
+                        var title = message.GetProperty("title").GetString() ?? throw new IOException("Missing notification title.");
+                        var text = message.GetProperty("message").GetString() ?? throw new IOException("Missing notification message.");
+                        context.Post(_ => LowUsage?.Invoke(title, text), null);
                         break;
                     case "completed":
                         if (pending.TryRemove(message.GetProperty("id").GetInt32(), out var completion)) {
-                            if (message.TryGetProperty("error", out var error)) completion.TrySetException(new IOException(error.GetString()));
+                            if (message.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String) completion.TrySetException(new IOException(error.GetString()));
                             else completion.TrySetResult();
                         }
                         break;
@@ -96,6 +117,7 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
             foreach (var completion in pending.Values) completion.TrySetException(failure);
             if (!lifetime.IsCancellationRequested)
                 context.Post(_ => { State = State with { Error = failure.Message }; Changed?.Invoke(); }, null);
+            lifetime.Cancel();
         }
     }
 
@@ -106,7 +128,7 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
             switch (message.GetProperty("method").GetString()) {
                 case "openBrowser":
                     var url = new Uri(message.GetProperty("url").GetString()!);
-                    if (url.Scheme is not ("https" or "http")) throw new IOException("Invalid sign-in address.");
+                    if (!IsSafeSignInURL(url)) throw new IOException("Invalid sign-in address.");
                     using (Process.Start(new ProcessStartInfo(url.AbsoluteUri) { UseShellExecute = true })) { }
                     break;
                 case "closeDesktop":
@@ -122,12 +144,19 @@ public sealed class CoreClient : IAccountClient, IAsyncDisposable
         catch (Exception) when (lifetime.IsCancellationRequested || process.HasExited) { }
     }
 
+    internal static bool IsSafeSignInURL(Uri url) =>
+        url.IsAbsoluteUri && !string.IsNullOrEmpty(url.Host) &&
+        (url.Scheme == Uri.UriSchemeHttps || (url.Scheme == Uri.UriSchemeHttp && url.IsLoopback));
+
     public async ValueTask DisposeAsync()
     {
-        process.StandardInput.Close();
+        Interlocked.Exchange(ref disposing, 1);
+        lifetime.Cancel();
+        await writeLock.WaitAsync();
+        try { process.StandardInput.Close(); }
+        finally { writeLock.Release(); }
         try { await process.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(5)); }
         catch (TimeoutException) { if (!process.HasExited) process.Kill(entireProcessTree: true); }
-        lifetime.Cancel();
         try { await Task.WhenAll(reader, stderr); } catch (OperationCanceledException) { }
         process.Dispose(); lifetime.Dispose(); writeLock.Dispose();
     }

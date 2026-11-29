@@ -3,6 +3,7 @@ import Combine
 import Foundation
 import ServiceManagement
 import AppKit
+import UserNotifications
 
 enum LaunchAtLoginState: Equatable {
     case disabled
@@ -32,20 +33,70 @@ enum LaunchAtLoginState: Equatable {
 
 @MainActor
 final class AppModel: AccountController, @MainActor ObservableObject {
-    let objectWillChange = ObservableObjectPublisher()
     @Published private(set) var launchAtLoginState: LaunchAtLoginState = .disabled
+    var onSettledChange: (@MainActor () -> Void)?
 
-    override init(store: AccountStore, codex: any AccountClient, switchService: any SwitchServicing) {
-        super.init(store: store, codex: codex, switchService: switchService)
-        onChange = { [weak self] in self?.objectWillChange.send() }
+    override init(store: AccountStore, codex: any AccountClient, switchService: any SwitchServicing,
+                  subscriptionClient: (any SubscriptionClient)? = nil) {
+        super.init(store: store, codex: codex, switchService: switchService, subscriptionClient: subscriptionClient)
+        onWillChange = { [weak self] in self?.objectWillChange.send() }
+        onChange = { [weak self] in self?.onSettledChange?() }
         refreshLaunchAtLoginStatus()
     }
 
     static func live() -> AppModel {
         let store = AccountStore()
         let codex = CodexClient()
-        return AppModel(store: store, codex: codex,
-                        switchService: SwitchService(desktop: DesktopController(), store: store, codex: CredentialIdentity()))
+        return AppModel(
+            store: store,
+            codex: codex,
+            switchService: SwitchService(desktop: DesktopController(), store: store, codex: CredentialIdentity()),
+            subscriptionClient: LiveSubscriptionClient()
+        )
+    }
+
+    func chooseLowUsageThreshold(_ threshold: Int?) async {
+        do {
+            if threshold != nil, settings.lowUsageThreshold == nil {
+                guard Bundle.main.bundleIdentifier != nil else {
+                    showNotificationError(key: "low_usage_app_bundle")
+                    return
+                }
+                let granted = try await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+                guard granted else {
+                    showNotificationError(key: "low_usage_permission")
+                    return
+                }
+            }
+            try await setLowUsageThreshold(threshold)
+        } catch {
+            reportError(error)
+        }
+    }
+
+    func postLowUsageNotification(title: String, message: String) {
+        Task {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = message
+            do {
+                try await UNUserNotificationCenter.current().add(
+                    UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil)
+                )
+            } catch {
+                reportError(error)
+            }
+        }
+    }
+
+    private func showNotificationError(key: String) {
+        visibleError = OperationError(
+            stage: nil,
+            titleKey: "operation_failed",
+            messageKey: key,
+            message: text(key),
+            underlyingDescription: nil
+        )
     }
 
     var launchesAtLogin: Bool { launchAtLoginState.isOn }
@@ -53,7 +104,10 @@ final class AppModel: AccountController, @MainActor ObservableObject {
     var launchAtLoginUnavailable: Bool { launchAtLoginState == .unavailable }
 
     func refreshLaunchAtLoginStatus() {
-        launchAtLoginState = LaunchAtLoginState(status: SMAppService.mainApp.status)
+        let next = LaunchAtLoginState(status: SMAppService.mainApp.status)
+        if next != launchAtLoginState {
+            launchAtLoginState = next
+        }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -61,8 +115,7 @@ final class AppModel: AccountController, @MainActor ObservableObject {
             if enabled { try SMAppService.mainApp.register() }
             else { try SMAppService.mainApp.unregister() }
         } catch {
-            visibleError = OperationError(stage: nil, titleKey: "operation_failed", messageKey: nil,
-                                          message: error.localizedDescription, underlyingDescription: nil)
+            reportError(error)
         }
         refreshLaunchAtLoginStatus()
     }

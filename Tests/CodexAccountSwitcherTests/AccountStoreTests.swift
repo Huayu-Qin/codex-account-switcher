@@ -208,7 +208,7 @@ struct AccountStoreTests {
             id: UUID(), displayName: "First", email: "first@example.com",
             accountID: "account-first", createdAt: Date(timeIntervalSince1970: 1), lastUsedAt: nil
         )
-        try await store.importCurrentProfile(first)
+        try await store.seedActiveProfile(first)
         var registry = try await store.loadRegistry()
         #expect(registry.activeAccountID == first.id)
         #expect(registry.accounts == [first])
@@ -241,7 +241,7 @@ struct AccountStoreTests {
             id: UUID(), displayName: "First", email: "first@example.com",
             accountID: "account-first", createdAt: Date(), lastUsedAt: nil
         )
-        try await store.importCurrentProfile(first)
+        try await store.seedActiveProfile(first)
         let firstHome = await store.profileHome(id: first.id)
         #expect(try permissions(firstHome.appending(path: "auth.json")) == 0o600)
 
@@ -357,12 +357,56 @@ struct AccountStoreTests {
             lastUsedAt: nil
         )
 
-        try await fixture.store.importCurrentProfile(profile)
+        try await fixture.store.seedActiveProfile(profile)
         try await fixture.store.cacheWeeklyUsage(usage, profileID: accountID, fetchedAt: fetchedAt)
         let reloadedStore = AccountStore(baseURL: fixture.support, activeHomeURL: fixture.activeHome)
         let cache = try await reloadedStore.loadUsageCache()
 
         #expect(cache.entries == [UsageCacheEntry(profileID: accountID, usage: usage, fetchedAt: fetchedAt)])
+        #expect(try permissions(fixture.support.appending(path: "usage-cache.json")) == 0o600)
+    }
+
+    @Test func cachesMultipleWeeklyUsageEntriesInOneBatch() async throws {
+        let fixture = try StoreFixture()
+        defer { fixture.remove() }
+
+        let firstID = UUID()
+        let secondID = UUID()
+        let unknownID = UUID()
+        let firstProfile = AccountProfile(
+            id: firstID, displayName: "One", email: "one@example.com",
+            accountID: "account-1", createdAt: Date(), lastUsedAt: nil
+        )
+        let secondProfile = AccountProfile(
+            id: secondID, displayName: "Two", email: "two@example.com",
+            accountID: "account-2", createdAt: Date(), lastUsedAt: nil
+        )
+        try await fixture.store.seedActiveProfile(firstProfile)
+        let secondHome = try await fixture.store.createProfileDirectory(id: secondID)
+        try Data("second-fixture".utf8).write(to: secondHome.appendingPathComponent("auth.json"))
+        try await fixture.store.addProfile(secondProfile)
+
+        let firstEntry = UsageCacheEntry(
+            profileID: firstID,
+            usage: WeeklyUsage(remainingPercent: 80, resetsAt: Date(timeIntervalSince1970: 1_750_000_000)),
+            fetchedAt: Date(timeIntervalSince1970: 1_749_000_000)
+        )
+        let secondEntry = UsageCacheEntry(
+            profileID: secondID,
+            usage: WeeklyUsage(remainingPercent: 35, resetsAt: Date(timeIntervalSince1970: 1_750_100_000), fiveHourRemainingPercent: 60),
+            fetchedAt: Date(timeIntervalSince1970: 1_749_000_100)
+        )
+        let unknownEntry = UsageCacheEntry(
+            profileID: unknownID,
+            usage: WeeklyUsage(remainingPercent: 10, resetsAt: Date(timeIntervalSince1970: 1_750_200_000)),
+            fetchedAt: Date(timeIntervalSince1970: 1_749_000_200)
+        )
+
+        try await fixture.store.cacheWeeklyUsage([firstEntry, secondEntry, unknownEntry])
+        let reloadedStore = AccountStore(baseURL: fixture.support, activeHomeURL: fixture.activeHome)
+        let cache = try await reloadedStore.loadUsageCache()
+
+        #expect(cache.entries == [firstEntry, secondEntry])
         #expect(try permissions(fixture.support.appending(path: "usage-cache.json")) == 0o600)
     }
 
@@ -382,12 +426,16 @@ struct AccountStoreTests {
         #expect(!legacySettings.showsFiveHourUsage)
         #expect(!AppSettings.default.showsFiveHourUsage)
         #expect(legacySettings.statusBarUsageWindow == .fiveHour)
+        #expect(legacySettings.popoverAccountRows == .three)
+        #expect(legacySettings.lowUsageThreshold == nil)
 
         let updatedSettings = AppSettings(
             language: .simplifiedChinese,
             showsMenuBarPercentage: false,
             showsFiveHourUsage: true,
-            statusBarUsageWindow: .weekly
+            statusBarUsageWindow: .weekly,
+            popoverAccountRows: .eight,
+            lowUsageThreshold: 15
         )
         try await fixture.store.saveSettings(updatedSettings)
         let reloadedStore = AccountStore(
@@ -396,6 +444,14 @@ struct AccountStoreTests {
         )
         #expect(try await reloadedStore.loadSettings() == updatedSettings)
         #expect(try permissions(settingsURL) == 0o600)
+
+        for invalid in [0, 100] {
+            try Data(#"{"lowUsageThreshold":\#(invalid)}"#.utf8).write(to: settingsURL)
+            do {
+                _ = try await fixture.store.loadSettings()
+                Issue.record("Out-of-range threshold \(invalid) should fail decoding.")
+            } catch is DecodingError {}
+        }
     }
 
     @Test func decodesLegacyWeeklyOnlyUsageCache() async throws {
@@ -459,7 +515,7 @@ struct AccountStoreTests {
         )
         try Data(#"{"accountId":"original-id","email":"original@example.com"}"#.utf8)
             .write(to: fixture.activeHome.appending(path: "auth.json"))
-        try await fixture.store.importCurrentProfile(original)
+        try await fixture.store.seedActiveProfile(original)
         let originalAuth = await fixture.store.profileHome(id: original.id).appending(path: "auth.json")
         let originalBytes = try Data(contentsOf: originalAuth)
 

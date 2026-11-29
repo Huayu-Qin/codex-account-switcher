@@ -2,28 +2,30 @@ using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Win32.SafeHandles;
 
 namespace CodexAccountSwitcher.Core;
 
 public sealed record DesktopInstallation(string Executable, string? AppUserModelId = null);
 
-public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstallation>> discover)
+public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstallation>> discover, bool allowMissingInstallation = false)
 {
     private const int ErrorInsufficientBuffer = 122;
     private const int ErrorSuccess = 0;
+    private const uint ProcessQueryLimitedInformation = 0x1000;
 
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-    private static extern int GetApplicationUserModelId(IntPtr process, ref uint length, StringBuilder? appUserModelId);
+    private static extern int GetApplicationUserModelId(SafeProcessHandle process, ref uint length, StringBuilder? appUserModelId);
 
-    public static async Task<DesktopInstallation> DiscoverAsync(string? explicitPath, CancellationToken ct = default)
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(uint desiredAccess, [MarshalAs(UnmanagedType.Bool)] bool inheritHandle, int processId);
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool QueryFullProcessImageNameW(SafeProcessHandle process, uint flags, StringBuilder filename, ref uint size);
+
+    public static async Task<DesktopInstallation> DiscoverAsync(CancellationToken ct = default)
     {
-        if (!string.IsNullOrWhiteSpace(explicitPath))
-        {
-            var full = Path.GetFullPath(explicitPath);
-            if (!File.Exists(full) || !Path.GetExtension(full).Equals(".exe", StringComparison.OrdinalIgnoreCase))
-                throw new FileNotFoundException("The configured Codex Desktop executable was not found.");
-            return new(full);
-        }
         // The Store package executable may be named ChatGPT.exe. Discover from the manifest;
         // process-name matching alone can close unrelated apps or a codex.exe CLI.
         const string script = "[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false); $p = Get-AppxPackage -Name OpenAI.Codex | Select-Object -First 1; if ($p) { [xml]$m = Get-Content -LiteralPath (Join-Path $p.InstallLocation 'AppxManifest.xml'); $a = @($m.Package.Applications.Application)[0]; @{ executable = (Join-Path $p.InstallLocation $a.Executable); appId = ($p.PackageFamilyName + '!' + $a.Id) } | ConvertTo-Json -Compress }";
@@ -66,6 +68,7 @@ public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstal
                 if (!process.HasExited && MatchesInstallation(process, installation))
                 { result.Add(process); continue; }
             }
+            catch (System.ComponentModel.Win32Exception) when (HasExited(process)) { }
             catch (System.ComponentModel.Win32Exception)
             {
                 process.Dispose();
@@ -80,23 +83,37 @@ public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstal
 
     internal static bool MatchesInstallation(Process process, DesktopInstallation installation)
     {
+        using var handle = OpenProcess(ProcessQueryLimitedInformation, false, process.Id);
+        if (handle.IsInvalid) throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+
         // AUMIDs stay stable across Store package versions; a running app can retain its old install path after an update.
         if (installation.AppUserModelId is { } expectedAppUserModelId &&
-            ReadApplicationUserModelId(process) is { } actualAppUserModelId)
+            ReadApplicationUserModelId(handle) is { } actualAppUserModelId)
             return string.Equals(actualAppUserModelId, expectedAppUserModelId, StringComparison.OrdinalIgnoreCase);
 
-        return string.Equals(process.MainModule?.FileName, installation.Executable, StringComparison.OrdinalIgnoreCase);
+        var filename = new StringBuilder(32768);
+        uint length = (uint)filename.Capacity;
+        if (!QueryFullProcessImageNameW(handle, 0, filename, ref length))
+            throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+        return string.Equals(filename.ToString(), installation.Executable, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static string? ReadApplicationUserModelId(Process process)
+    private static string? ReadApplicationUserModelId(SafeProcessHandle handle)
     {
         uint length = 0;
-        var result = GetApplicationUserModelId(process.Handle, ref length, null);
+        var result = GetApplicationUserModelId(handle, ref length, null);
         if (result != ErrorInsufficientBuffer || length == 0) return null;
 
         var value = new StringBuilder((int)length);
-        result = GetApplicationUserModelId(process.Handle, ref length, value);
+        result = GetApplicationUserModelId(handle, ref length, value);
         return result == ErrorSuccess ? value.ToString() : null;
+    }
+
+    private static bool HasExited(Process process)
+    {
+        try { return process.HasExited; }
+        catch (InvalidOperationException) { return false; }
+        catch (System.ComponentModel.Win32Exception) { return false; }
     }
 
     public Task CloseAsync(CancellationToken cancellationToken) => CloseAsync(cancellationToken, TimeSpan.FromSeconds(30));
@@ -105,7 +122,9 @@ public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstal
     {
         cancellationToken.ThrowIfCancellationRequested();
         // Store package paths are versioned, so resolve the executable for every handoff.
-        var installation = await discover(cancellationToken);
+        DesktopInstallation installation;
+        try { installation = await discover(cancellationToken); }
+        catch (FileNotFoundException) when (allowMissingInstallation) { return; }
         var processes = FindDesktopProcesses(installation);
         try
         {
@@ -125,10 +144,7 @@ public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstal
             while (true)
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                var remaining = FindDesktopProcesses(installation);
-                var count = remaining.Count;
-                foreach (var process in remaining) process.Dispose();
-                if (count == 0 && processes.All(process => process.HasExited)) return;
+                if (CountRunningProcesses(installation) == 0 && processes.All(process => process.HasExited)) return;
                 if (stopwatch.Elapsed > exitTimeout)
                     throw new TimeoutException($"Codex Desktop or its child processes did not exit within {exitTimeout.TotalSeconds:g} seconds. Close them manually before switching; the account was not changed.");
                 await Task.Delay(200, cancellationToken);
@@ -144,7 +160,9 @@ public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstal
     public async Task OpenAsync(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var installation = await discover(cancellationToken);
+        DesktopInstallation installation;
+        try { installation = await discover(cancellationToken); }
+        catch (FileNotFoundException) when (allowMissingInstallation) { return; }
         var info = installation.AppUserModelId == null
             ? new ProcessStartInfo(installation.Executable) { UseShellExecute = true }
             : new ProcessStartInfo(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.Windows), "explorer.exe"))
@@ -155,12 +173,17 @@ public sealed class DesktopController(Func<CancellationToken, Task<DesktopInstal
         while (stopwatch.Elapsed < TimeSpan.FromSeconds(15))
         {
             cancellationToken.ThrowIfCancellationRequested();
-            var running = FindDesktopProcesses(installation);
-            var count = running.Count;
-            foreach (var process in running) process.Dispose();
-            if (count > 0) return;
+            if (CountRunningProcesses(installation) > 0) return;
             await Task.Delay(250, cancellationToken);
         }
         throw new IOException("Codex Desktop did not start within 15 seconds. Open it manually; the selected account remains active.");
+    }
+
+    private static int CountRunningProcesses(DesktopInstallation installation)
+    {
+        var running = FindDesktopProcesses(installation);
+        var count = running.Count;
+        foreach (var process in running) process.Dispose();
+        return count;
     }
 }

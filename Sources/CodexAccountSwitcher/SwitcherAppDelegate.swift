@@ -1,26 +1,30 @@
 import AppKit
 import Combine
 import SwiftUI
+import UserNotifications
 
 @MainActor
-final class SwitcherAppDelegate: NSObject, NSApplicationDelegate {
+final class SwitcherAppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     let model = AppModel.live()
     let updater = AppUpdater()
-    let tiboForecast = TiboForecastModel()
 
     private var utilityWindows: [Bool: NSWindow] = [:]
-    private var modelObservation: AnyCancellable?
     private var wakeObservation: AnyCancellable?
     private var hasFinishedLaunching = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         hasFinishedLaunching = true
-        modelObservation = model.objectWillChange.sink { [weak self] in
+        model.onSettledChange = { [weak self] in
             guard let self else { return }
-            updater.accountOperationInProgress = model.isMutating || model.isAddingAccount
+            self.updater.accountOperationInProgress = self.model.isMutating || self.model.isAddingAccount
+        }
+        if Bundle.main.bundleIdentifier != nil {
+            UNUserNotificationCenter.current().delegate = self
+            model.onLowUsage = { [weak model] title, message in
+                model?.postLowUsageNotification(title: title, message: message)
+            }
         }
         updater.start()
-        tiboForecast.start()
         wakeObservation = NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)
             .sink { [weak self] _ in
                 Task { @MainActor in self?.model.refreshWeeklyUsage() }
@@ -74,5 +78,17 @@ final class SwitcherAppDelegate: NSObject, NSApplicationDelegate {
             self?.utilityWindows[settings]?.close()
         }
         .onExitCommand { [weak self] in self?.utilityWindows[settings]?.close() }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model.cancelAddingAccount()
+        model.stopBackgroundUsageRefresh()
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification
+    ) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
     }
 }

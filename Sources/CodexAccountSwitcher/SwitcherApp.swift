@@ -2,6 +2,10 @@ import SwitcherCore
 import AppKit
 import SwiftUI
 
+/// Resolves directly to `SwiftUI.State` property wrapper rather than the SDK macro overload,
+/// allowing builds under both Command Line Tools and full Xcode.
+typealias ViewState<Value> = SwiftUI.State<Value>
+
 @main
 struct SwitcherApp: App {
     @NSApplicationDelegateAdaptor(SwitcherAppDelegate.self) private var appDelegate

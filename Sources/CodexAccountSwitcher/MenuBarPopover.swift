@@ -5,8 +5,8 @@ import SwiftUI
 struct MenuBarPopover: View {
     @ObservedObject var model: AppModel
     @ObservedObject var updater: AppUpdater
-    @ObservedObject var tiboForecast: TiboForecastModel
-    @State private var page: PopoverPage = .accounts
+    @ViewState private var page: PopoverPage = .accounts
+    @ViewState private var accountListMaxHeight = Self.accountListMaxHeight(on: NSScreen.main)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -52,7 +52,9 @@ struct MenuBarPopover: View {
         .frame(width: 400)
         .onAppear {
             page = model.isAddingAccount ? .manageAccounts : .accounts
-            Task { await tiboForecast.refreshIfDue() }
+            accountListMaxHeight = Self.accountListMaxHeight(
+                on: NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main
+            )
         }
         .task {
             await model.start()
@@ -73,11 +75,11 @@ struct MenuBarPopover: View {
                     .fixedSize()
                     .disabled(model.isMutating || updater.isInstalling)
                 }
-                    .font(.caption)
-                    .foregroundStyle(.orange)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(10)
-                    .background(.orange.opacity(0.08))
+                .font(.caption)
+                .foregroundStyle(.orange)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(10)
+                .background(.orange.opacity(0.08))
             }
 
             if model.accounts.isEmpty {
@@ -86,24 +88,17 @@ struct MenuBarPopover: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 28)
             } else {
-                Group {
-                    if model.accounts.count <= 3 {
-                        accountList(model.accounts)
-                    } else {
-                        // The first three rows determine the viewport's intrinsic height.
-                        accountList(Array(model.accounts.prefix(3)))
-                            .hidden()
-                            .overlay {
-                                ScrollView { accountList(model.accounts) }
-                            }
+                TimelineView(.periodic(from: .now, by: 60)) { context in
+                    CappedScrollList(
+                        items: model.accounts,
+                        limit: model.settings.popoverAccountRows.rawValue,
+                        maxHeight: accountListMaxHeight
+                    ) { items in
+                        accountList(items, now: context.date)
                     }
+                    .fixedSize(horizontal: false, vertical: true)
                 }
-                // Ignore the initial zero-height probe and the previous page's height.
-                .fixedSize(horizontal: false, vertical: true)
             }
-
-            Divider()
-            TiboForecastEntry(model: model, forecastModel: tiboForecast)
 
             if let version = updater.availableVersion {
                 Divider()
@@ -154,7 +149,12 @@ struct MenuBarPopover: View {
         }
     }
 
-    private func accountList(_ accounts: [AccountProfile]) -> some View {
+    private static func accountListMaxHeight(on screen: NSScreen?) -> CGFloat? {
+        // Leave space for the footer, update banner, and status messages.
+        screen.map { $0.visibleFrame.height * 0.75 }
+    }
+
+    private func accountList(_ accounts: [AccountProfile], now: Date) -> some View {
         VStack(spacing: 8) {
             ForEach(accounts) { account in
                 Button {
@@ -168,9 +168,11 @@ struct MenuBarPopover: View {
                         account: account,
                         usageState: model.usageStates[account.id] ?? .idle,
                         subscription: model.subscriptionSnapshots[account.id],
+                        subscriptionState: model.subscriptionStates[account.id] ?? .idle,
                         isActive: account.id == model.activeAccountID,
                         language: model.settings.language,
-                        showsFiveHourUsage: model.settings.showsFiveHourUsage
+                        showsFiveHourUsage: model.settings.showsFiveHourUsage,
+                        now: now
                     )
                 }
                 .buttonStyle(.plain)
@@ -197,7 +199,7 @@ private struct SwitchConfirmationPage: View {
     var body: some View {
         VStack(spacing: 0) {
             PopoverHeader(
-                title: model.format("switch_title", account.displayName),
+                title: model.format("switch_title", account.confirmationTitle),
                 backTitle: model.text("cancel"),
                 onBack: onCancel
             )
@@ -205,6 +207,12 @@ private struct SwitchConfirmationPage: View {
             Divider()
 
             VStack(alignment: .leading, spacing: 14) {
+                if let email = account.labeledEmail {
+                    Text(verbatim: email)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
                 Text(model.text("switch_body"))
                     .font(.system(size: 11.5))
                     .foregroundStyle(.secondary)
@@ -270,7 +278,7 @@ private struct FooterAction: View {
     var shortcut: KeyboardShortcut?
     let action: () -> Void
 
-    @State private var isHovering = false
+    @ViewState private var isHovering = false
 
     init(
         title: String,
